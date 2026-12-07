@@ -166,6 +166,18 @@ describe('LineChatAgent の再送の扱い', () => {
     ])
   })
 
+  // alarm は少なくとも 1 回の実行しか保証しないので、同じ依頼で runTurn が重ねて呼ばれうる。
+  it('同じ依頼で runTurn が重ねて呼ばれても、生成と返信は 1 回だけ', async () => {
+    const { target, model } = await stubModelWithCalls('user:U1', '返事')
+    const { calls } = stubLineApi()
+    const request = { text: 'やあ', replyToken: 'tok', eventId: 'evt-1', now: Date.now() }
+
+    await Promise.all([target.runTurn(request), target.runTurn(request)])
+
+    expect(replyTexts(calls)).toEqual(['返事'])
+    expect(model.doStreamCalls).toHaveLength(1)
+  })
+
   it('eventId が違えば同じ文面でも別のターンとして扱う', async () => {
     const agent = await stubModel('user:U1', textModel('返事'))
     stubLineApi()

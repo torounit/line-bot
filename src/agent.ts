@@ -1,5 +1,6 @@
 import { anthropic, createAnthropic } from '@ai-sdk/anthropic'
 import { AIChatAgent, type OnChatMessageOptions } from '@cloudflare/ai-chat'
+import type { AgentContext } from 'agents'
 import { convertToModelMessages, type LanguageModel, pruneMessages, streamText } from 'ai'
 import { abortAfter } from './abort'
 import { systemPrompt } from './ai/prompt'
@@ -63,6 +64,17 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
 
   /** 進行中のターンの TurnRequest.now。 */
   #now: number | undefined
+
+  constructor(ctx: AgentContext, env: CloudflareBindings) {
+    super(ctx, env)
+    // agents も自分の表をコンストラクタで作る。this.sql は同期 API なので、
+    // 最初のリクエストより先に表が揃う。
+    this.sql`CREATE TABLE IF NOT EXISTS line_turns (
+      event_id TEXT PRIMARY KEY,
+      received_at INTEGER NOT NULL,
+      started_at INTEGER
+    )`
+  }
 
   /** 生成に使うモデルを返す。テストは runInDurableObject でこのメソッドを差し替える。 */
   protected async createModel(): Promise<LanguageModel> {
@@ -150,12 +162,8 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    */
   #markProcessed(eventId: string, now: number): boolean {
     // this.sql は同期 API なので、判定と記録の間に他のリクエストは割り込まない。
-    this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
-      event_id TEXT PRIMARY KEY,
-      received_at INTEGER NOT NULL
-    )`
-    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
-    const inserted = this.sql`INSERT INTO line_processed_events (event_id, received_at)
+    this.sql`DELETE FROM line_turns WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
+    const inserted = this.sql`INSERT INTO line_turns (event_id, received_at)
       VALUES (${eventId}, ${now})
       ON CONFLICT (event_id) DO NOTHING
       RETURNING event_id`
@@ -163,10 +171,30 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
   }
 
   /**
+   * ターンの実行を始めたことを記録する。すでに始めていれば false を返す。
+   */
+  #markStarted(eventId: string, now: number): boolean {
+    // alarm が重なると同じ schedule の行が二度読まれ、runTurn も二度呼ばれる。
+    // 行が消えるのはコールバックが終わった後なので、schedule の側では防げない。
+    // #markProcessed と同じく 1 文で判定と記録を済ませるので、二度目は通らない。
+    const started = this.sql`INSERT INTO line_turns (event_id, received_at, started_at)
+      VALUES (${eventId}, ${now}, ${now})
+      ON CONFLICT (event_id) DO UPDATE SET started_at = excluded.started_at
+        WHERE started_at IS NULL
+      RETURNING event_id`
+    return started.length > 0
+  }
+
+  /**
    * schedule のコールバック。1 ターンを生成して返信する。
    * 生成に失敗してもフォールバック文言で返信する。
    */
   async runTurn(request: TurnRequest): Promise<void> {
+    // 二度目の実行では replyToken を使い切っていて返信は届かず、生成と履歴の追記だけが重なる。
+    if (!this.#markStarted(request.eventId, request.now)) {
+      trace('turn.rerun', { eventId: request.eventId })
+      return
+    }
     const startedAt = Date.now()
     // ターンは直列に進むので、インスタンスに置いても他のターンと混ざらない。
     this.#now = request.now
