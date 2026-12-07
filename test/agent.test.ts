@@ -1,11 +1,10 @@
-import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
+import { runDurableObjectAlarm } from 'cloudflare:test'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LineChatAgent } from '../src/agent'
 import {
   cleanupAgents,
   failingModel,
   reasoningModel,
-  stub,
   stubModel,
   stubModelWithCalls,
   textModel,
@@ -173,34 +172,6 @@ describe('LineChatAgent の再送の扱い', () => {
     const { calls } = stubLineApi()
     const request = { text: 'やあ', replyToken: 'tok', eventId: 'evt-1', now: Date.now() }
 
-    await Promise.all([target.runTurn(request), target.runTurn(request)])
-
-    expect(replyTexts(calls)).toEqual(['返事'])
-    expect(model.doStreamCalls).toHaveLength(1)
-  })
-
-  // started_at 列を足す前に作られた表が、本番の DO に残っている。
-  it('started_at 列の無い古い表でも、記録を引き継いで動く', async () => {
-    const now = Date.now()
-    // 表はコンストラクタで作られるので、古い形に作り直してから DO を再起動させる。
-    await runInDurableObject(stub('user:U1'), (_instance, state) => {
-      state.storage.sql.exec('DROP TABLE line_processed_events')
-      state.storage.sql.exec(`CREATE TABLE line_processed_events (
-        event_id TEXT PRIMARY KEY,
-        received_at INTEGER NOT NULL
-      )`)
-      state.storage.sql.exec(
-        'INSERT INTO line_processed_events (event_id, received_at) VALUES (?, ?)',
-        'evt-old',
-        now,
-      )
-    })
-    await runInDurableObject(stub('user:U1'), (_instance, state) => state.abort()).catch(() => {})
-    const { target, model } = await stubModelWithCalls('user:U1', '返事')
-    const { calls } = stubLineApi()
-    const request = { text: 'やあ', replyToken: 'tok', eventId: 'evt-old', now }
-
-    expect(await target.startTurn(request)).toBe(false)
     await Promise.all([target.runTurn(request), target.runTurn(request)])
 
     expect(replyTexts(calls)).toEqual(['返事'])

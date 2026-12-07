@@ -103,7 +103,14 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
     super(ctx, env)
     // agents も自分の表をコンストラクタで作る。this.sql は同期 API なので、
     // 最初のリクエストより先に表が揃う。
-    this.#prepareEventTable()
+    this.sql`CREATE TABLE IF NOT EXISTS line_turns (
+      event_id TEXT PRIMARY KEY,
+      received_at INTEGER NOT NULL,
+      started_at INTEGER
+    )`
+    // 以前の表。再送をはじくための 24 時間分の記録しか無く、失っても困らない。
+    // すべての DO が一度起動し直すまで残っているので、この行は消さない。
+    this.sql`DROP TABLE IF EXISTS line_processed_events`
   }
 
   /**
@@ -214,8 +221,8 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * 返信して完結させるので、後から届いた再送でやり直す必要は無い。
    */
   #markProcessed(eventId: string, now: number): boolean {
-    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
-    const inserted = this.sql`INSERT INTO line_processed_events (event_id, received_at)
+    this.sql`DELETE FROM line_turns WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
+    const inserted = this.sql`INSERT INTO line_turns (event_id, received_at)
       VALUES (${eventId}, ${now})
       ON CONFLICT (event_id) DO NOTHING
       RETURNING event_id`
@@ -229,25 +236,12 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
     // alarm が重なると同じ schedule の行が二度読まれ、runTurn も二度呼ばれる。
     // 行が消えるのはコールバックが終わった後なので、schedule の側では防げない。
     // #markProcessed と同じく 1 文で判定と記録を済ませるので、二度目は通らない。
-    const started = this.sql`INSERT INTO line_processed_events (event_id, received_at, started_at)
+    const started = this.sql`INSERT INTO line_turns (event_id, received_at, started_at)
       VALUES (${eventId}, ${now}, ${now})
       ON CONFLICT (event_id) DO UPDATE SET started_at = excluded.started_at
         WHERE started_at IS NULL
       RETURNING event_id`
     return started.length > 0
-  }
-
-  /** イベントの記録の表を用意する。 */
-  #prepareEventTable(): void {
-    this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
-      event_id TEXT PRIMARY KEY,
-      received_at INTEGER NOT NULL,
-      started_at INTEGER
-    )`
-    // started_at を足す前に作られた表が既存の DO に残っている。
-    const [{ count }] = this.sql<{ count: number }>`SELECT COUNT(*) AS count
-      FROM pragma_table_info('line_processed_events') WHERE name = 'started_at'`
-    if (count === 0) this.sql`ALTER TABLE line_processed_events ADD COLUMN started_at INTEGER`
   }
 
   /**
