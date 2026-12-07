@@ -1,5 +1,6 @@
 import { anthropic, createAnthropic } from '@ai-sdk/anthropic'
 import { AIChatAgent, type OnChatMessageOptions } from '@cloudflare/ai-chat'
+import type { AgentContext } from 'agents'
 import { convertToModelMessages, type LanguageModel, pruneMessages, streamText } from 'ai'
 import { abortAfter } from './abort'
 import { systemPrompt } from './ai/prompt'
@@ -97,6 +98,17 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * （_runExclusiveChatTurn が直列化する）ので、インスタンスに置いて受け渡す。
    */
   #now: number | undefined
+
+  constructor(ctx: AgentContext, env: CloudflareBindings) {
+    super(ctx, env)
+    // agents も自分の表をコンストラクタで作る。this.sql は同期 API なので、
+    // 最初のリクエストより先に表が揃う。
+    this.sql`CREATE TABLE IF NOT EXISTS line_turns (
+      event_id TEXT PRIMARY KEY,
+      received_at INTEGER NOT NULL,
+      started_at INTEGER
+    )`
+  }
 
   /**
    * 使うモデルを 1 メソッドに閉じ込めた差し替え可能な継ぎ目。
@@ -206,16 +218,27 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * 返信して完結させるので、後から届いた再送でやり直す必要は無い。
    */
   #markProcessed(eventId: string, now: number): boolean {
-    this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
-      event_id TEXT PRIMARY KEY,
-      received_at INTEGER NOT NULL
-    )`
-    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
-    const inserted = this.sql`INSERT INTO line_processed_events (event_id, received_at)
+    this.sql`DELETE FROM line_turns WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
+    const inserted = this.sql`INSERT INTO line_turns (event_id, received_at)
       VALUES (${eventId}, ${now})
       ON CONFLICT (event_id) DO NOTHING
       RETURNING event_id`
     return inserted.length > 0
+  }
+
+  /**
+   * ターンの実行を始めたことを記録する。すでに始めていれば false を返す。
+   */
+  #markStarted(eventId: string, now: number): boolean {
+    // alarm が重なると同じ schedule の行が二度読まれ、runTurn も二度呼ばれる。
+    // 行が消えるのはコールバックが終わった後なので、schedule の側では防げない。
+    // #markProcessed と同じく 1 文で判定と記録を済ませるので、二度目は通らない。
+    const started = this.sql`INSERT INTO line_turns (event_id, received_at, started_at)
+      VALUES (${eventId}, ${now}, ${now})
+      ON CONFLICT (event_id) DO UPDATE SET started_at = excluded.started_at
+        WHERE started_at IS NULL
+      RETURNING event_id`
+    return started.length > 0
   }
 
   /**
@@ -224,6 +247,11 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * 失敗しても再配送されないため、返信までをここで完結させる。
    */
   async runTurn(request: TurnRequest): Promise<void> {
+    // 二度目の実行では replyToken を使い切っていて返信は届かず、生成と履歴の追記だけが重なる。
+    if (!this.#markStarted(request.eventId, request.now)) {
+      trace('turn.rerun', { eventId: request.eventId })
+      return
+    }
     const startedAt = Date.now()
     this.#now = request.now
     // DO 内の Date.now() は alarm 起動直後だと古いので、経過時間も request.now で測る。
