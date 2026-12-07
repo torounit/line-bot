@@ -1,5 +1,6 @@
 import { anthropic, createAnthropic } from '@ai-sdk/anthropic'
 import { AIChatAgent, type OnChatMessageOptions } from '@cloudflare/ai-chat'
+import type { AgentContext } from 'agents'
 import { convertToModelMessages, type LanguageModel, pruneMessages, streamText } from 'ai'
 import { abortAfter } from './abort'
 import { systemPrompt } from './ai/prompt'
@@ -97,6 +98,13 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * （_runExclusiveChatTurn が直列化する）ので、インスタンスに置いて受け渡す。
    */
   #now: number | undefined
+
+  constructor(ctx: AgentContext, env: CloudflareBindings) {
+    super(ctx, env)
+    // agents も自分の表をコンストラクタで作る。this.sql は同期 API なので、
+    // 最初のリクエストより先に表が揃う。
+    this.#prepareEventTable()
+  }
 
   /**
    * 使うモデルを 1 メソッドに閉じ込めた差し替え可能な継ぎ目。
@@ -206,7 +214,7 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * 返信して完結させるので、後から届いた再送でやり直す必要は無い。
    */
   #markProcessed(eventId: string, now: number): boolean {
-    this.#prepareEventTable(now)
+    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
     const inserted = this.sql`INSERT INTO line_processed_events (event_id, received_at)
       VALUES (${eventId}, ${now})
       ON CONFLICT (event_id) DO NOTHING
@@ -221,7 +229,6 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
     // alarm が重なると同じ schedule の行が二度読まれ、runTurn も二度呼ばれる。
     // 行が消えるのはコールバックが終わった後なので、schedule の側では防げない。
     // #markProcessed と同じく 1 文で判定と記録を済ませるので、二度目は通らない。
-    this.#prepareEventTable(now)
     const started = this.sql`INSERT INTO line_processed_events (event_id, received_at, started_at)
       VALUES (${eventId}, ${now}, ${now})
       ON CONFLICT (event_id) DO UPDATE SET started_at = excluded.started_at
@@ -230,8 +237,8 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
     return started.length > 0
   }
 
-  /** イベントの記録の表を用意し、期限を過ぎた記録を消す。 */
-  #prepareEventTable(now: number): void {
+  /** イベントの記録の表を用意する。 */
+  #prepareEventTable(): void {
     this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
       event_id TEXT PRIMARY KEY,
       received_at INTEGER NOT NULL,
@@ -241,7 +248,6 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
     const [{ count }] = this.sql<{ count: number }>`SELECT COUNT(*) AS count
       FROM pragma_table_info('line_processed_events') WHERE name = 'started_at'`
     if (count === 0) this.sql`ALTER TABLE line_processed_events ADD COLUMN started_at INTEGER`
-    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
   }
 
   /**
