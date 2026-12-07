@@ -1,4 +1,4 @@
-import { runDurableObjectAlarm } from 'cloudflare:test'
+import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LineChatAgent } from '../src/agent'
 import {
@@ -164,6 +164,43 @@ describe('LineChatAgent の再送の扱い', () => {
       'assistant',
       'user',
     ])
+  })
+
+  // alarm は少なくとも 1 回の実行しか保証しないので、同じ依頼で runTurn が重ねて呼ばれうる。
+  it('同じ依頼で runTurn が重ねて呼ばれても、生成と返信は 1 回だけ', async () => {
+    const { target, model } = await stubModelWithCalls('user:U1', '返事')
+    const { calls } = stubLineApi()
+    const request = { text: 'やあ', replyToken: 'tok', eventId: 'evt-1', now: Date.now() }
+
+    await Promise.all([target.runTurn(request), target.runTurn(request)])
+
+    expect(replyTexts(calls)).toEqual(['返事'])
+    expect(model.doStreamCalls).toHaveLength(1)
+  })
+
+  // started_at 列を足す前に作られた表が、本番の DO に残っている。
+  it('started_at 列の無い古い表でも、記録を引き継いで動く', async () => {
+    const { target, model } = await stubModelWithCalls('user:U1', '返事')
+    const { calls } = stubLineApi()
+    const now = Date.now()
+    await runInDurableObject(target, (_instance, state) => {
+      state.storage.sql.exec(`CREATE TABLE line_processed_events (
+        event_id TEXT PRIMARY KEY,
+        received_at INTEGER NOT NULL
+      )`)
+      state.storage.sql.exec(
+        'INSERT INTO line_processed_events (event_id, received_at) VALUES (?, ?)',
+        'evt-old',
+        now,
+      )
+    })
+    const request = { text: 'やあ', replyToken: 'tok', eventId: 'evt-old', now }
+
+    expect(await target.startTurn(request)).toBe(false)
+    await Promise.all([target.runTurn(request), target.runTurn(request)])
+
+    expect(replyTexts(calls)).toEqual(['返事'])
+    expect(model.doStreamCalls).toHaveLength(1)
   })
 
   it('eventId が違えば同じ文面でも別のターンとして扱う', async () => {

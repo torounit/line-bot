@@ -206,11 +206,7 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
    * 返信して完結させるので、後から届いた再送でやり直す必要は無い。
    */
   #markProcessed(eventId: string, now: number): boolean {
-    this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
-      event_id TEXT PRIMARY KEY,
-      received_at INTEGER NOT NULL
-    )`
-    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
+    this.#prepareEventTable(now)
     const inserted = this.sql`INSERT INTO line_processed_events (event_id, received_at)
       VALUES (${eventId}, ${now})
       ON CONFLICT (event_id) DO NOTHING
@@ -219,11 +215,46 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
   }
 
   /**
+   * ターンの実行を始めたことを記録する。すでに始めていれば false を返す。
+   */
+  #markStarted(eventId: string, now: number): boolean {
+    // alarm が重なると同じ schedule の行が二度読まれ、runTurn も二度呼ばれる。
+    // 行が消えるのはコールバックが終わった後なので、schedule の側では防げない。
+    // #markProcessed と同じく 1 文で判定と記録を済ませるので、二度目は通らない。
+    this.#prepareEventTable(now)
+    const started = this.sql`INSERT INTO line_processed_events (event_id, received_at, started_at)
+      VALUES (${eventId}, ${now}, ${now})
+      ON CONFLICT (event_id) DO UPDATE SET started_at = excluded.started_at
+        WHERE started_at IS NULL
+      RETURNING event_id`
+    return started.length > 0
+  }
+
+  /** イベントの記録の表を用意し、期限を過ぎた記録を消す。 */
+  #prepareEventTable(now: number): void {
+    this.sql`CREATE TABLE IF NOT EXISTS line_processed_events (
+      event_id TEXT PRIMARY KEY,
+      received_at INTEGER NOT NULL,
+      started_at INTEGER
+    )`
+    // started_at を足す前に作られた表が既存の DO に残っている。
+    const [{ count }] = this.sql<{ count: number }>`SELECT COUNT(*) AS count
+      FROM pragma_table_info('line_processed_events') WHERE name = 'started_at'`
+    if (count === 0) this.sql`ALTER TABLE line_processed_events ADD COLUMN started_at INTEGER`
+    this.sql`DELETE FROM line_processed_events WHERE received_at < ${now - PROCESSED_EVENT_TTL_MS}`
+  }
+
+  /**
    * schedule のコールバック。DO の alarm() の中で実行されるので、
    * 呼び出し元 Worker の waitUntil の制限を受けない。
    * 失敗しても再配送されないため、返信までをここで完結させる。
    */
   async runTurn(request: TurnRequest): Promise<void> {
+    // 二度目の実行では replyToken を使い切っていて返信は届かず、生成と履歴の追記だけが重なる。
+    if (!this.#markStarted(request.eventId, request.now)) {
+      trace('turn.rerun', { eventId: request.eventId })
+      return
+    }
     const startedAt = Date.now()
     this.#now = request.now
     // DO 内の Date.now() は alarm 起動直後だと古いので、経過時間も request.now で測る。
