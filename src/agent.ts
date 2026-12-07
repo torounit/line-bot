@@ -108,9 +108,6 @@ export class LineChatAgent extends AIChatAgent<CloudflareBindings, ChatState> {
       received_at INTEGER NOT NULL,
       started_at INTEGER
     )`
-    // 以前の表。再送をはじくための 24 時間分の記録しか無く、失っても困らない。
-    // すべての DO が一度起動し直すまで残っているので、この行は消さない。
-    this.sql`DROP TABLE IF EXISTS line_processed_events`
   }
 
   /**
